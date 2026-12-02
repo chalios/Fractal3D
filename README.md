@@ -73,4 +73,4 @@ Quelques repères : une grille de 16384² occupe environ 2 Go de mémoire GPU, e
 
 ## Licence
 
-Voir le fichier [LICENSE.md](LICENSE.md).
+Voir le fichier [LICENSE](LICENSE).
