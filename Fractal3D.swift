@@ -1,17 +1,15 @@
-// Fractal3D.swift  (v5)
+// Fractal3D.swift  (v6)
 // Explorateur Mandelbrot / Julia en relief 3D, temps réel, 100 % Metal.
 // Deux modes de vue : ORBITE (vue d'ensemble) et EXPLORATION (marche à la 1ère personne).
 // + RENDU OFFLINE : export d'image très haute qualité (HEIC / PNG 16 bits / TIFF 16 bits).
-// + ZOOM PROFOND (v5) : jusqu'à ×10^30 environ grâce à la théorie des perturbations.
-//
-// Zoom profond :
-//   - le centre de la vue est stocké en virgule fixe multi-précision (jusqu'à 448 bits)
-//   - une orbite de référence est calculée sur le CPU en haute précision
-//   - le GPU n'itère que l'écart (delta) de chaque pixel à cette orbite, en float32
-//   - « rebasing » pour éviter les artefacts (glitches), choix automatique d'une bonne
-//     référence parmi plusieurs candidats quand la vue est immobile
-//   - estimation de distance (relief) calculée en échelle logarithmique : pas de débordement
-//   - le mode exploration et le rendu offline utilisent aussi le zoom profond
+// + ZOOM PROFOND : jusqu'à ×10^30 environ grâce à la théorie des perturbations.
+// + LUMIÈRE ET CIEL (v6) :
+//     - ombres par lancer de rayon dans la carte de hauteur, pénombre physique (taille du soleil),
+//       dithering, jusqu'à 128 pas en temps réel et 512 en rendu offline
+//     - occlusion ambiante par horizons dans la carte de hauteur
+//     - lumière déplaçable : soleil (azimut, élévation) ou lampe ponctuelle (+ distance)
+//     - ciel réaliste : dégradé atmosphérique, crépuscule, disque solaire et halo, étoiles,
+//       nuages procéduraux animés, lumière et ambiance qui suivent la hauteur du soleil
 //
 // Compilation en ligne de commande :
 //   swiftc -parse-as-library -O Fractal3D.swift -o Fractal3D
@@ -28,11 +26,13 @@
 //   W / S (Z / S en AZERTY)      rapprocher / éloigner la caméra
 //   flèches                      faire tourner la caméra
 //   double-clic                  zoom ×2 ; ⇧ + clic (Mandelbrot) : Julia en ce point
+//   L + glisser                  déplacer la lumière (azimut / élévation)
 //   E                            passer en mode exploration
 // EXPLORATION
 //   clic dans la vue             capture la souris (regard) ; Échap la libère
 //   ZQSD / WASD ou flèches       marcher ; ⇧ courir ; Espace sauter
 //   molette                      changer d'échelle (zoom fractal sur place)
+//   L + souris                   déplacer la lumière
 //   E                            revenir en orbite
 
 import SwiftUI
@@ -89,12 +89,17 @@ struct ComputeParams {
 
 struct RenderParams {
     float4x4 viewProj;
+    float4x4 invViewProj;
     float4   eye;
     float4   fogColor;
+    float4   lightDir;     // xyz : direction vers le soleil / la lampe ; w : distance de la lampe
+    float4   lightColor;   // rgb : intensité ; a : type (0 soleil, 1 lampe)
+    float4   skyA;         // x : ciel réaliste, y : nuages, z : couverture, w : temps (s)
+    float4   skyB;         // x : rayon angulaire du soleil (rad), y : tan(rayon) = douceur des ombres
     float    heightScale;
     int      gridSize;
     int      palette;
-    int      colorMode;  // 0 = par itérations (cyclique), 1 = par altitude
+    int      colorMode;    // 0 = par itérations (cyclique), 1 = par altitude
     float    colorFreq;
     float    colorOffset;
     float    fogStart;
@@ -102,7 +107,7 @@ struct RenderParams {
     float    warpA;
     int      shadowSteps;
     float    maxIterF;
-    float    pad1;
+    int      aoLevel;      // 0 = aucune, 1 = normale, 2 = haute
 };
 
 struct ChunkParams {
@@ -322,6 +327,124 @@ float3 palette(int idx, float t) {
 }
 
 // ---------------------------------------------------------------------------
+// Ciel : bruit, dégradé atmosphérique
+// ---------------------------------------------------------------------------
+inline float hash21(float2 p) {
+    p = fract(p * float2(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+inline float vnoise(float2 p) {
+    float2 i = floor(p);
+    float2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash21(i);
+    float b = hash21(i + float2(1.0, 0.0));
+    float c = hash21(i + float2(0.0, 1.0));
+    float d = hash21(i + float2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+inline float fbm(float2 p) {
+    float v = 0.0;
+    float a = 0.5;
+    for (int i = 0; i < 5; i++) {
+        v += a * vnoise(p);
+        p = p * 2.03 + 17.0;
+        a *= 0.5;
+    }
+    return v;
+}
+
+// Couleur du ciel sans soleil ni nuages : dégradé jour/nuit + teinte chaude au crépuscule
+inline float3 skyBase(float3 dir, float3 sun)
+{
+    float sunH = sun.y;
+    float day = smoothstep(-0.18, 0.18, sunH);
+    float k = pow(1.0 - clamp(dir.y, 0.0, 1.0), 3.0);        // 1 à l'horizon, 0 au zénith
+    float3 zen = mix(float3(0.004, 0.007, 0.025), float3(0.10, 0.28, 0.70), day);
+    float3 hor = mix(float3(0.015, 0.025, 0.06), float3(0.64, 0.79, 0.96), day);
+    float3 col = mix(zen, hor, k);
+
+    // Crépuscule : teinte chaude du côté du soleil
+    float tw = 1.0 - smoothstep(0.0, 0.35, fabs(sunH + 0.05));
+    float2 hd = normalize(dir.xz + 1e-5);
+    float2 sd = normalize(sun.xz + 1e-5);
+    float side = pow(max(dot(hd, sd), 0.0), 2.0);
+    float3 warm = float3(1.0, 0.42, 0.15);
+    col = mix(col, warm, tw * side * pow(k, 0.6) * 0.85);
+    col = mix(col, col * float3(1.0, 0.8, 0.7), tw * (1.0 - side) * 0.3 * k);
+    return col;
+}
+
+struct SkyOut {
+    float4 position [[position]];
+    float2 ndc;
+};
+
+// Triangle plein écran, à la profondeur maximale
+vertex SkyOut skyVertex(uint vid [[vertex_id]])
+{
+    float2 p = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? 3.0 : -1.0);
+    SkyOut o;
+    o.position = float4(p, 1.0, 1.0);
+    o.ndc = p;
+    return o;
+}
+
+fragment float4 skyFragment(SkyOut in [[stage_in]],
+                            constant RenderParams &r [[buffer(0)]])
+{
+    float4 pw = r.invViewProj * float4(in.ndc, 1.0, 1.0);
+    float3 dir = normalize(pw.xyz / pw.w - r.eye.xyz);
+    float3 sun = normalize(r.lightDir.xyz);
+
+    float3 col = skyBase(dir, sun);
+    float dayK = smoothstep(-0.05, 0.12, sun.y);
+    float above = smoothstep(-0.02, 0.03, dir.y);
+
+    // Soleil : disque et halo
+    float cosT = dot(dir, sun);
+    float rad = max(r.skyB.x, 0.004);
+    float disc = smoothstep(cos(rad * 1.3), cos(rad), cosT);
+    float glow = pow(max(cosT, 0.0), 28.0) * 0.35 + pow(max(cosT, 0.0), 6.0) * 0.10;
+    float3 sunCol = mix(float3(1.0, 0.45, 0.16), float3(1.0, 0.96, 0.88), smoothstep(0.0, 0.45, sun.y));
+    col += sunCol * (disc * 4.0 + glow) * dayK * above;
+
+    // Étoiles (de nuit)
+    float night = 1.0 - smoothstep(-0.25, 0.02, sun.y);
+    if (night > 0.01 && dir.y > 0.0) {
+        float2 sg = float2(atan2(dir.z, dir.x), asin(clamp(dir.y, -1.0, 1.0))) * 90.0;
+        float2 cell = floor(sg);
+        float h = hash21(cell);
+        float2 f = fract(sg) - 0.5;
+        float star = step(0.993, h) * smoothstep(0.30, 0.0, length(f));
+        col += float3(star) * night * smoothstep(0.0, 0.2, dir.y);
+    }
+
+    // Nuages procéduraux
+    if (r.skyA.y > 0.5 && dir.y > 0.0) {
+        float2 uv = dir.xz / (dir.y + 0.18) * 1.6 + float2(r.skyA.w * 0.012, r.skyA.w * 0.006);
+        float cover = clamp(r.skyA.z, 0.0, 1.0);
+        float f1 = fbm(uv);
+        float dens = smoothstep(1.0 - cover, 1.0 - cover + 0.28, f1);
+        if (dens > 0.001) {
+            // Éclairage : on compare la densité vers le soleil
+            float2 sdir = normalize(sun.xz + 1e-5);
+            float f2 = fbm(uv + sdir * 0.12);
+            float lit = clamp(0.5 + (f1 - f2) * 3.0, 0.0, 1.0);
+            float3 cloudCol = mix(float3(0.50, 0.55, 0.66), float3(1.0, 0.98, 0.95), lit);
+            cloudCol *= mix(float3(1.0, 0.62, 0.42), float3(1.0), smoothstep(0.0, 0.4, sun.y));
+            cloudCol *= 0.08 + 0.92 * dayK;
+            float fade = smoothstep(0.0, 0.22, dir.y);
+            col = mix(col, cloudCol, dens * fade * 0.95);
+        }
+    }
+    return float4(saturate(col), 1.0);
+}
+
+// ---------------------------------------------------------------------------
 // Maillage : un sommet par texel de la carte de hauteur
 // ---------------------------------------------------------------------------
 struct VOut {
@@ -409,39 +532,106 @@ fragment float4 meshFragment(VOut in [[stage_in]],
     float3 base = palette(r.palette, t);
     base = mix(base, float3(0.02, 0.02, 0.03), inside);
 
-    float3 L = normalize(float3(0.5, 0.8, 0.3));
+    // ---- Lumière : soleil (direction) ou lampe ponctuelle ----
+    bool skyOn = (r.skyA.x > 0.5);
+    bool lamp  = (r.lightColor.w > 0.5);
+    float3 sunDir = normalize(r.lightDir.xyz);
+    float3 L = sunDir;
+    float tMax = 3.0;
+    float att = 1.0;
+    if (lamp) {
+        float3 dl = sunDir * r.lightDir.w - in.world;
+        float dist = max(length(dl), 1e-3);
+        L = dl / dist;
+        tMax = dist;
+        att = clamp((r.lightDir.w * r.lightDir.w) / max(dist * dist, 0.04), 0.0, 4.0);
+    }
     float3 V = normalize(r.eye.xyz - in.world);
     float3 H = normalize(L + V);
+    float ndl = dot(N, L);
 
-    // Ombres douces : lancer de rayon vers le soleil dans la carte de hauteur
+    // Bruit d'entrelacement (transforme les bandes en grain fin)
+    float jitter = fract(52.9829189 * fract(dot(in.position.xy, float2(0.06711056, 0.00583715))));
+
+    // ---- Ombres : lancer de rayon dans la carte de hauteur ----
+    // Pas géométriques, pénombre physique : visibilité = clamp(0.5 + 0.5 * d / (tan(rayon) * t))
     float shadow = 1.0;
-    if (r.shadowSteps > 0) {
-        float3 ro = in.world + N * 0.0015;
-        float t = 0.004;
-        float g = pow(300.0, 1.0 / float(r.shadowSteps));
+    if (r.shadowSteps > 0 && ndl > 0.0) {
+        float3 ro = in.world + N * 0.0012;
+        float soft = max(r.skyB.y, 0.002);
+        float t0 = 0.003;
+        float g = pow(max(tMax / t0, 2.0), 1.0 / float(r.shadowSteps));
+        float tr = t0 * (1.0 + (g - 1.0) * jitter);
         for (int i = 0; i < r.shadowSteps; i++) {
-            float3 p = ro + L * t;
-            if (p.y > 0.0 || abs(p.x) > 1.0 || abs(p.z) > 1.0) break;   // la hauteur max vaut 0
+            float3 p = ro + L * tr;
+            if (p.y > 0.0 || fabs(p.x) > 1.0 || fabs(p.z) > 1.0 || tr > tMax) break;   // hauteur max = 0
             float2 sp  = float2(unwarpF(p.x, r.warpA), unwarpF(-p.z, r.warpA));
             float2 uvs = ((sp + 1.0) / ds + 0.5) / n;
             float hT = tex.sample(smp, uvs, level(0)).x * hs;
             float d  = p.y - hT;
-            shadow = min(shadow, clamp(10.0 * d / t, 0.0, 1.0));
-            if (shadow < 0.01) break;
-            t *= g;
+            shadow = min(shadow, clamp(0.5 + 0.5 * d / (soft * tr), 0.0, 1.0));
+            if (shadow < 0.005) break;
+            tr *= g;
         }
+        shadow = shadow * shadow * (3.0 - 2.0 * shadow);
     }
 
-    float diff = max(dot(N, L), 0.0) * shadow;
-    float spec = pow(max(dot(N, H), 0.0), 40.0) * 0.25 * shadow;
-    float amb  = 0.25 + 0.15 * N.y;
+    // ---- Occlusion ambiante par horizons dans la carte de hauteur ----
+    float ao = 1.0;
+    if (r.aoLevel > 0) {
+        int dirs  = (r.aoLevel == 1) ? 6 : 10;
+        int steps = (r.aoLevel == 1) ? 4 : 6;
+        float vis = 0.0;
+        for (int j = 0; j < dirs; j++) {
+            float a = (float(j) + jitter) * 6.2831853 / float(dirs);
+            float2 dd = float2(cos(a), sin(a));                      // direction (x, z)
+            float planeSlope = dd.x * dydx + dd.y * dydz;            // pente du plan tangent
+            float maxS = -1000.0;
+            float rr = 0.006;
+            for (int k = 0; k < steps; k++) {
+                float2 xz = in.world.xz + dd * rr;
+                if (fabs(xz.x) > 1.0 || fabs(xz.y) > 1.0) break;
+                float2 sp  = float2(unwarpF(xz.x, r.warpA), unwarpF(-xz.y, r.warpA));
+                float2 uvs = ((sp + 1.0) / ds + 0.5) / n;
+                float hT = tex.sample(smp, uvs, level(0)).x * hs;
+                maxS = max(maxS, (hT - in.world.y) / rr);
+                rr *= 2.0;
+            }
+            float rel = max(maxS - planeSlope, 0.0);
+            float sh = rel / sqrt(1.0 + rel * rel);                  // sin de l'angle d'horizon
+            vis += 1.0 - sh;
+        }
+        ao = pow(clamp(vis / float(dirs), 0.0, 1.0), 1.5);
+    }
 
-    float3 col = base * (amb + 0.85 * diff) + spec;
+    // ---- Couleurs de lumière et d'ambiance ----
+    float3 lightCol = r.lightColor.rgb * att;
+    float3 ambCol = float3(0.25);
+    if (skyOn) {
+        float sH = sunDir.y;
+        float dayK = smoothstep(-0.05, 0.12, sH);
+        float3 sunTint = mix(float3(1.0, 0.50, 0.22), float3(1.0, 0.97, 0.92), smoothstep(0.0, 0.5, sH));
+        if (!lamp) lightCol *= sunTint * dayK;
+        float3 skyAmb = 0.6 * skyBase(float3(0.0, 1.0, 0.0), sunDir)
+                      + 0.4 * skyBase(normalize(float3(1.0, 0.15, 0.0)), sunDir);
+        ambCol = skyAmb * 0.75;
+    }
+
+    float diff = max(ndl, 0.0) * shadow;
+    float spec = pow(max(dot(N, H), 0.0), 40.0) * 0.25 * shadow;
+    float amb  = (0.75 + 0.45 * N.y) * ao;
+
+    float3 col = base * (ambCol * amb + lightCol * 0.85 * diff) + lightCol * spec;
 
     // Brouillard (mode exploration) : masque aussi le bord de la carte
     if (r.fogEnd > r.fogStart) {
         float d = length(r.eye.xyz - in.world);
-        col = mix(col, r.fogColor.rgb, smoothstep(r.fogStart, r.fogEnd, d));
+        float3 fogCol = r.fogColor.rgb;
+        if (skyOn) {
+            float3 vd = normalize(in.world - r.eye.xyz);
+            fogCol = skyBase(normalize(float3(vd.x, 0.04, vd.z)), sunDir);
+        }
+        col = mix(col, fogCol, smoothstep(r.fogStart, r.fogEnd, d));
     }
     return float4(col, 1.0);
 }
@@ -476,8 +666,13 @@ struct ComputeParams: Equatable {
 
 struct RenderParams {
     var viewProj: simd_float4x4
+    var invViewProj: simd_float4x4
     var eye: SIMD4<Float>
     var fogColor: SIMD4<Float>
+    var lightDir: SIMD4<Float>
+    var lightColor: SIMD4<Float>
+    var skyA: SIMD4<Float>
+    var skyB: SIMD4<Float>
     var heightScale: Float
     var gridSize: Int32
     var palette: Int32
@@ -489,7 +684,7 @@ struct RenderParams {
     var warpA: Float
     var shadowSteps: Int32
     var maxIterF: Float
-    var pad1: Float = 0
+    var aoLevel: Int32
 }
 
 struct ChunkParams {
@@ -881,11 +1076,27 @@ final class FractalModel: ObservableObject {
     @Published var colorFreq = 0.04
     @Published var colorOffset = 0.0
 
+    // Lumière
+    @Published var lightLamp = false      // false = soleil, true = lampe ponctuelle
+    @Published var lightAz = 1.03         // azimut (rad)
+    @Published var lightEl = 0.94         // élévation (rad)
+    @Published var lightDist = 2.0        // distance de la lampe (unités monde)
+    @Published var lightIntensity = 1.0
+    @Published var sunSize = 0.03         // rayon angulaire du soleil (rad) : disque et douceur des ombres
+
+    // Ciel
+    @Published var skyRealistic = true
+    @Published var cloudsOn = true
+    @Published var cloudCover = 0.5
+    @Published var cloudAnimate = true
+    var skyTime = 0.0
+
     // Qualité temps réel
     @Published var gridSize = 1024
     @Published var centerDensity = 0.8    // 0 = grille uniforme, 0.95 = très dense au centre
     @Published var ssaa = 2               // suréchantillonnage fractal (n × n)
-    @Published var shadowSteps = 32       // 0 = pas d'ombres
+    @Published var shadowSteps = 64       // 0 = pas d'ombres
+    @Published var aoLevel = 1            // occlusion ambiante : 0, 1, 2
     @Published var adaptive = true        // raffinement progressif
     @Published var wireframe = false
 
@@ -902,7 +1113,7 @@ final class FractalModel: ObservableObject {
     @Published var walkSpeed = 0.25       // unités monde / seconde
     @Published var eyeHeight = 0.04
     @Published var exploreFov = 75.0      // degrés
-    @Published var nightSky = false
+    @Published var nightSky = false       // (ciel simple uniquement)
     @Published var captured = false
     var eyeY = 0.0
     var vy = 0.0
@@ -913,7 +1124,8 @@ final class FractalModel: ObservableObject {
     @Published var offGrid = 16384
     @Published var offIter = 10000.0
     @Published var offSsaa = 1
-    @Published var offShadow = 128
+    @Published var offShadow = 256
+    @Published var offAO = 2
     @Published var offFormat: ExportFormat = .heic
     @Published var offQuality = 0.95
     @Published var offlineBusy = false
@@ -961,6 +1173,13 @@ final class FractalModel: ObservableObject {
         elevation = 0.7
         distance = 2.2
         if mode == .explore { spawnExplorer() }
+    }
+
+    /// Déplace la lumière à la souris (touche L maintenue)
+    func moveLight(dx: Double, dy: Double) {
+        let a = lightAz + dx * 0.01
+        lightAz = atan2(sin(a), cos(a))
+        lightEl = min(max(lightEl - dy * 0.01, -0.35), 1.55)
     }
 
     // MARK: Rendu offline : lancement / annulation
@@ -1232,7 +1451,9 @@ final class Renderer: NSObject, MTKViewDelegate {
     private let library: MTLLibrary
     private let computePSO: MTLComputePipelineState
     private let renderPSO: MTLRenderPipelineState
+    private let skyPSO: MTLRenderPipelineState
     private let depthState: MTLDepthStencilState
+    private let skyDepthState: MTLDepthStencilState
     private let dummyRef: MTLBuffer
     private let model: FractalModel
 
@@ -1262,7 +1483,9 @@ final class Renderer: NSObject, MTKViewDelegate {
             library = lib
             guard let cf = lib.makeFunction(name: "fractalHeight"),
                   let vf = lib.makeFunction(name: "meshVertex"),
-                  let ff = lib.makeFunction(name: "meshFragment") else { return nil }
+                  let ff = lib.makeFunction(name: "meshFragment"),
+                  let sv = lib.makeFunction(name: "skyVertex"),
+                  let sf = lib.makeFunction(name: "skyFragment") else { return nil }
             computePSO = try device.makeComputePipelineState(function: cf)
 
             let d = MTLRenderPipelineDescriptor()
@@ -1272,6 +1495,14 @@ final class Renderer: NSObject, MTKViewDelegate {
             d.colorAttachments[0].pixelFormat = view.colorPixelFormat
             d.depthAttachmentPixelFormat = view.depthStencilPixelFormat
             renderPSO = try device.makeRenderPipelineState(descriptor: d)
+
+            let sd = MTLRenderPipelineDescriptor()
+            sd.vertexFunction = sv
+            sd.fragmentFunction = sf
+            sd.rasterSampleCount = view.sampleCount
+            sd.colorAttachments[0].pixelFormat = view.colorPixelFormat
+            sd.depthAttachmentPixelFormat = view.depthStencilPixelFormat
+            skyPSO = try device.makeRenderPipelineState(descriptor: sd)
         } catch {
             print("Erreur Metal :", error)
             return nil
@@ -1281,6 +1512,14 @@ final class Renderer: NSObject, MTKViewDelegate {
         dd.isDepthWriteEnabled = true
         guard let ds = device.makeDepthStencilState(descriptor: dd) else { return nil }
         depthState = ds
+
+        // Le ciel est dessiné après le relief, à la profondeur maximale, sans écrire la profondeur
+        let sdd = MTLDepthStencilDescriptor()
+        sdd.depthCompareFunction = .lessEqual
+        sdd.isDepthWriteEnabled = false
+        guard let sds = device.makeDepthStencilState(descriptor: sdd) else { return nil }
+        skyDepthState = sds
+
         guard let dr = device.makeBuffer(length: 16, options: .storageModeShared) else { return nil }
         dummyRef = dr
         super.init()
@@ -1288,7 +1527,7 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
-    // MARK: Caméra (partagée entre le rendu direct et le rendu offline)
+    // MARK: Caméra et lumière (partagées entre le rendu direct et le rendu offline)
 
     func cameraSetup(aspect: Float) -> CameraSetup {
         let explore = (model.mode == .explore)
@@ -1319,6 +1558,40 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         return CameraSetup(eye: eye, viewProj: proj * vm,
                            fogStart: fogStart, fogEnd: fogEnd, sky: sky)
+    }
+
+    /// Paramètres de rendu communs (caméra, lumière, ciel, couleurs)
+    func makeRenderParams(cam: CameraSetup, n: Int, iters: Int,
+                          shadowSteps: Int, aoLevel: Int) -> RenderParams {
+        let lamp = model.lightLamp
+        let az = Float(model.lightAz)
+        let el = Float(lamp ? max(model.lightEl, 0.03) : model.lightEl)
+        let dir = SIMD3<Float>(cos(el) * sin(az), sin(el), cos(el) * cos(az))
+        let inten = Float(model.lightIntensity)
+        let radius = Float(model.sunSize)
+        let clouds: Float = (model.skyRealistic && model.cloudsOn) ? 1 : 0
+
+        return RenderParams(viewProj: cam.viewProj,
+                            invViewProj: cam.viewProj.inverse,
+                            eye: SIMD4<Float>(cam.eye, 1),
+                            fogColor: SIMD4<Float>(cam.sky, 1),
+                            lightDir: SIMD4<Float>(dir, Float(model.lightDist)),
+                            lightColor: SIMD4<Float>(inten, inten, inten, lamp ? 1 : 0),
+                            skyA: SIMD4<Float>(model.skyRealistic ? 1 : 0, clouds,
+                                               Float(model.cloudCover), Float(model.skyTime)),
+                            skyB: SIMD4<Float>(radius, tan(radius), 0, 0),
+                            heightScale: Float(model.heightScale),
+                            gridSize: Int32(n),
+                            palette: Int32(model.palette),
+                            colorMode: Int32(model.colorMode.rawValue),
+                            colorFreq: Float(model.colorFreq),
+                            colorOffset: Float(model.colorOffset),
+                            fogStart: cam.fogStart,
+                            fogEnd: cam.fogEnd,
+                            warpA: Float(model.centerDensity),
+                            shadowSteps: Int32(shadowSteps),
+                            maxIterF: Float(iters),
+                            aoLevel: Int32(aoLevel))
     }
 
     // MARK: Ressources par résolution
@@ -1383,6 +1656,9 @@ final class Renderer: NSObject, MTKViewDelegate {
             model.animationAngle += dt * 0.25
             model.juliaX = 0.7885 * cos(model.animationAngle)
             model.juliaY = 0.7885 * sin(model.animationAngle)
+        }
+        if model.skyRealistic && model.cloudsOn && model.cloudAnimate {
+            model.skyTime += dt
         }
         onFrame?()
 
@@ -1492,25 +1768,12 @@ final class Renderer: NSObject, MTKViewDelegate {
             computed[n] = cp
         }
 
-        // 3) Caméra et paramètres de rendu
+        // 3) Caméra, lumière et ciel
         model.lastViewProj = cam.viewProj
+        var rp = makeRenderParams(cam: cam, n: n, iters: iters,
+                                  shadowSteps: model.shadowSteps, aoLevel: model.aoLevel)
 
-        var rp = RenderParams(viewProj: cam.viewProj,
-                              eye: SIMD4<Float>(cam.eye, 1),
-                              fogColor: SIMD4<Float>(cam.sky, 1),
-                              heightScale: Float(model.heightScale),
-                              gridSize: Int32(n),
-                              palette: Int32(model.palette),
-                              colorMode: Int32(model.colorMode.rawValue),
-                              colorFreq: Float(model.colorFreq),
-                              colorOffset: Float(model.colorOffset),
-                              fogStart: cam.fogStart,
-                              fogEnd: cam.fogEnd,
-                              warpA: Float(model.centerDensity),
-                              shadowSteps: Int32(model.shadowSteps),
-                              maxIterF: Float(iters))
-
-        // 4) Rendu du relief
+        // 4) Rendu du relief puis du ciel
         if let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) {
             enc.setRenderPipelineState(renderPSO)
             enc.setDepthStencilState(depthState)
@@ -1525,6 +1788,14 @@ final class Renderer: NSObject, MTKViewDelegate {
                                       indexType: .uint32,
                                       indexBuffer: ib,
                                       indexBufferOffset: 0)
+
+            if model.skyRealistic {
+                enc.setTriangleFillMode(.fill)
+                enc.setRenderPipelineState(skyPSO)
+                enc.setDepthStencilState(skyDepthState)
+                enc.setFragmentBytes(&rp, length: MemoryLayout<RenderParams>.stride, index: 0)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            }
             enc.endEncoding()
         }
         cmd.present(drawable)
@@ -1681,20 +1952,8 @@ extension Renderer {
                                  refOffY: 0,
                                  refSerial: 0)
 
-        let rend = RenderParams(viewProj: cam.viewProj,
-                                eye: SIMD4<Float>(cam.eye, 1),
-                                fogColor: SIMD4<Float>(cam.sky, 1),
-                                heightScale: Float(model.heightScale),
-                                gridSize: Int32(n),
-                                palette: Int32(model.palette),
-                                colorMode: Int32(model.colorMode.rawValue),
-                                colorFreq: Float(model.colorFreq),
-                                colorOffset: Float(model.colorOffset),
-                                fogStart: cam.fogStart,
-                                fogEnd: cam.fogEnd,
-                                warpA: Float(model.centerDensity),
-                                shadowSteps: Int32(model.offShadow),
-                                maxIterF: Float(iters))
+        let rend = makeRenderParams(cam: cam, n: n, iters: iters,
+                                    shadowSteps: model.offShadow, aoLevel: model.offAO)
 
         let token = CancelToken()
         model.cancelToken = token
@@ -1853,6 +2112,7 @@ extension Renderer {
         }
 
         let pso: MTLRenderPipelineState
+        let skyPso: MTLRenderPipelineState
         do {
             let d = MTLRenderPipelineDescriptor()
             d.vertexFunction = library.makeFunction(name: "meshVertexChunk")
@@ -1861,9 +2121,18 @@ extension Renderer {
             d.colorAttachments[0].pixelFormat = .rgba16Unorm
             d.depthAttachmentPixelFormat = .depth32Float
             pso = try device.makeRenderPipelineState(descriptor: d)
+
+            let sd = MTLRenderPipelineDescriptor()
+            sd.vertexFunction = library.makeFunction(name: "skyVertex")
+            sd.fragmentFunction = library.makeFunction(name: "skyFragment")
+            sd.rasterSampleCount = 4
+            sd.colorAttachments[0].pixelFormat = .rgba16Unorm
+            sd.depthAttachmentPixelFormat = .depth32Float
+            skyPso = try device.makeRenderPipelineState(descriptor: sd)
         } catch {
             return .failed("Pipeline de rendu offline : \(error.localizedDescription)")
         }
+        let skyOn = job.render.skyA.x > 0.5
 
         // Boîtes englobantes écran de chaque bloc du maillage (pour ne dessiner que le nécessaire)
         let nc = (n - 1 + chunkCells - 1) / chunkCells
@@ -1945,6 +2214,7 @@ extension Renderer {
                         SIMD4<Float>(tx, ty, 0, 1)))
                     var rp = job.render
                     rp.viewProj = crop * job.render.viewProj
+                    rp.invViewProj = rp.viewProj.inverse      // pour le ciel de cette tuile
 
                     let cd = MTLTextureDescriptor()
                     cd.textureType = .type2DMultisample
@@ -2015,6 +2285,14 @@ extension Renderer {
                                                   indexType: .uint32,
                                                   indexBuffer: indexBuf,
                                                   indexBufferOffset: 0)
+                    }
+
+                    // Ciel : dessiné après le relief, uniquement là où il n'y a pas de terrain
+                    if skyOn {
+                        enc.setRenderPipelineState(skyPso)
+                        enc.setDepthStencilState(skyDepthState)
+                        enc.setFragmentBytes(&rp, length: MemoryLayout<RenderParams>.stride, index: 0)
+                        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
                     }
                     enc.endEncoding()
                     cmd.commit()
@@ -2143,6 +2421,11 @@ final class FractalView: MTKView {
     }
 
     private func look(_ e: NSEvent) {
+        // Touche L maintenue : on déplace la lumière au lieu de la caméra
+        if model.keys.contains(37) {
+            model.moveLight(dx: Double(e.deltaX), dy: Double(e.deltaY))
+            return
+        }
         model.yaw += Double(e.deltaX) * 0.003
         model.pitch = min(max(model.pitch - Double(e.deltaY) * 0.003, -1.5), 1.5)
     }
@@ -2169,6 +2452,10 @@ final class FractalView: MTKView {
 
     override func mouseDragged(with e: NSEvent) {
         if model.mode == .explore { look(e); return }
+        if model.keys.contains(37) {                 // L + glisser : déplacer la lumière
+            model.moveLight(dx: Double(e.deltaX), dy: Double(e.deltaY))
+            return
+        }
         let rotating = (model.mouseMode == .rotate) != e.modifierFlags.contains(.option)
         if rotating { rotate(e) } else { pan(e) }
     }
@@ -2309,6 +2596,7 @@ struct ControlPanel: View {
 
                 if model.mode == .orbit { cameraSection } else { exploreSection }
 
+                lightSection
                 iterationSection
                 reliefSection
                 colorSection
@@ -2382,7 +2670,42 @@ struct ControlPanel: View {
                 slider("Hauteur des yeux", $model.eyeHeight, 0.01...0.2, "%.3f")
                 slider("Champ de vision", $model.exploreFov, 50...110, "%.0f°")
                 zoomSlider
-                Toggle("Ciel de nuit", isOn: $model.nightSky)
+            }
+        }
+    }
+
+    private var lightSection: some View {
+        GroupBox("Lumière et ciel") {
+            VStack(alignment: .leading, spacing: 8) {
+                Picker("Type de lumière", selection: $model.lightLamp) {
+                    Text("Soleil").tag(false)
+                    Text("Lampe").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+
+                slider("Azimut", $model.lightAz, -Double.pi...Double.pi, "%.2f rad")
+                slider("Élévation", $model.lightEl, -0.35...1.55, "%.2f rad")
+                if model.lightLamp {
+                    slider("Distance de la lampe", $model.lightDist, 0.2...6, "%.2f")
+                }
+                slider("Intensité", $model.lightIntensity, 0...2, "%.2f")
+                slider("Taille du soleil / douceur", $model.sunSize, 0.005...0.15, "%.3f")
+
+                Divider()
+                Toggle("Ciel réaliste", isOn: $model.skyRealistic)
+                if model.skyRealistic {
+                    Toggle("Nuages", isOn: $model.cloudsOn)
+                    if model.cloudsOn {
+                        slider("Couverture", $model.cloudCover, 0...1, "%.2f")
+                        Toggle("Nuages animés", isOn: $model.cloudAnimate)
+                    }
+                } else {
+                    Toggle("Ciel de nuit", isOn: $model.nightSky)
+                }
+                Text("Astuce : maintiens L et glisse dans la vue pour déplacer la lumière.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
         }
     }
@@ -2449,11 +2772,21 @@ struct ControlPanel: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
 
-                Text("Ombres").font(.caption)
+                Text("Ombres (pas de lancer de rayon)").font(.caption)
                 Picker("Ombres", selection: $model.shadowSteps) {
                     Text("Aucune").tag(0)
-                    Text("Normales").tag(32)
-                    Text("Hautes").tag(64)
+                    Text("32").tag(32)
+                    Text("64").tag(64)
+                    Text("128").tag(128)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+
+                Text("Occlusion ambiante").font(.caption)
+                Picker("Occlusion ambiante", selection: $model.aoLevel) {
+                    Text("Aucune").tag(0)
+                    Text("Normale").tag(1)
+                    Text("Haute").tag(2)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
@@ -2485,7 +2818,7 @@ struct ControlPanel: View {
     private var exportSection: some View {
         GroupBox("Export haute qualité (rendu offline)") {
             VStack(alignment: .leading, spacing: 8) {
-                Text("Utilise la vue actuelle : caméra, relief, palette, ciel, zoom profond…")
+                Text("Utilise la vue actuelle : caméra, relief, palette, lumière, ciel, zoom profond…")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
 
@@ -2514,12 +2847,21 @@ struct ControlPanel: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
 
-                Text("Ombres").font(.caption)
+                Text("Ombres (pas de lancer de rayon)").font(.caption)
                 Picker("Ombres", selection: $model.offShadow) {
                     Text("Aucune").tag(0)
-                    Text("64").tag(64)
                     Text("128").tag(128)
                     Text("256").tag(256)
+                    Text("512").tag(512)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+
+                Text("Occlusion ambiante").font(.caption)
+                Picker("Occlusion ambiante", selection: $model.offAO) {
+                    Text("Aucune").tag(0)
+                    Text("Normale").tag(1)
+                    Text("Haute").tag(2)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
@@ -2561,10 +2903,10 @@ struct ControlPanel: View {
                 .foregroundStyle(.secondary)
             Divider()
             if model.mode == .orbit {
-                Text("Glisser : déplacer (ou tourner)\nClic droit / ⌥ + glisser : l'inverse\nMolette : zoom fractal\n⌥ + molette ou W/S : distance caméra\nFlèches : tourner\nDouble-clic : zoom ×2\n⇧ + clic (Mandelbrot) : Julia ici\nE : mode exploration")
+                Text("Glisser : déplacer (ou tourner)\nClic droit / ⌥ + glisser : l'inverse\nMolette : zoom fractal\n⌥ + molette ou W/S : distance caméra\nFlèches : tourner\nL + glisser : déplacer la lumière\nDouble-clic : zoom ×2\n⇧ + clic (Mandelbrot) : Julia ici\nE : mode exploration")
                     .foregroundStyle(.secondary)
             } else {
-                Text("Clic dans la vue : capturer la souris\nÉchap : libérer la souris\nZQSD / WASD / flèches : marcher\n⇧ : courir · Espace : sauter\nMolette : changer d'échelle\nE : retour en orbite")
+                Text("Clic dans la vue : capturer la souris\nÉchap : libérer la souris\nZQSD / WASD / flèches : marcher\n⇧ : courir · Espace : sauter\nMolette : changer d'échelle\nL + souris : déplacer la lumière\nE : retour en orbite")
                     .foregroundStyle(.secondary)
             }
         }
@@ -2586,7 +2928,7 @@ struct ExploreHUD: View {
                 Text(String(format: "Échelle : ×%.3g", 3.5 / model.viewSize))
                 Text(model.captured ? "Échap : libérer la souris"
                                     : "Cliquer dans la vue pour capturer la souris")
-                Text("ZQSD / WASD / flèches : marcher · ⇧ : courir · Espace : sauter · Molette : échelle · E : quitter")
+                Text("ZQSD / WASD / flèches : marcher · ⇧ : courir · Espace : sauter · Molette : échelle · L : lumière · E : quitter")
             }
             .font(.caption.monospaced())
             .foregroundStyle(.white)
